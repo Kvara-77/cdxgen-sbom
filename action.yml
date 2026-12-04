@@ -1,0 +1,159 @@
+name: cdxgen SBOM
+description: Detects the project types in a directory and generates a CycloneDX SBOM with cdxgen.
+
+inputs:
+  path:
+    description: Directory to scan, relative to the workspace.
+    default: "."
+  output-file:
+    description: SBOM file name.
+    default: bom.json
+  container-images:
+    description: Also scan referenced Docker images, in a second SBOM.
+    default: "false"
+  install-deps:
+    description: Install dependencies to find transitive ones (runs project code).
+    default: "false"
+  upload-artifact:
+    description: Upload the SBOMs as a job artifact.
+    default: "true"
+  artifact-name:
+    description: Artifact name.
+    default: sbom
+  retention-days:
+    description: Artifact retention, in days.
+    default: "30"
+
+outputs:
+  types:
+    description: Detected cdxgen types.
+    value: ${{ steps.detect.outputs.types }}
+  sbom-file:
+    description: Path of the source SBOM.
+    value: ${{ steps.cdxgen.outputs.sbom-file }}
+  containers-sbom-file:
+    description: Path of the container image SBOM (empty if not generated).
+    value: ${{ steps.containers.outputs.sbom-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      id: inputs
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
+        INPUT_CONTAINER_IMAGES: ${{ inputs.container-images }}
+        INPUT_INSTALL_DEPS: ${{ inputs.install-deps }}
+        INPUT_RETENTION_DAYS: ${{ inputs.retention-days }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+      run: |
+        set -euo pipefail
+        workspace="$(realpath "$GITHUB_WORKSPACE")"
+        scan_dir="$(realpath -e -- "$GITHUB_WORKSPACE/$INPUT_PATH")" || {
+          echo "::error::Directory not found: $INPUT_PATH"; exit 1; }
+        case "$scan_dir/" in
+          "$workspace"/*) ;;
+          *) echo "::error::The directory must stay inside the workspace: $INPUT_PATH"; exit 1 ;;
+        esac
+        if [[ ! "$INPUT_OUTPUT_FILE" =~ ^[A-Za-z0-9._-]+\.json$ || "$INPUT_OUTPUT_FILE" == .* ]]; then
+          echo "::error::output-file must be a plain .json file name"; exit 1
+        fi
+        for value in "$INPUT_CONTAINER_IMAGES" "$INPUT_INSTALL_DEPS"; do
+          [[ "$value" == "true" || "$value" == "false" ]] || {
+            echo "::error::container-images and install-deps must be \"true\" or \"false\""; exit 1; }
+        done
+        [[ "$INPUT_ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || {
+          echo "::error::artifact-name may only contain letters, digits, . _ -"; exit 1; }
+        [[ "$INPUT_RETENTION_DAYS" =~ ^[0-9]{1,2}$ ]] || {
+          echo "::error::retention-days must be a number of days"; exit 1; }
+        out_dir="$RUNNER_TEMP/cdxgen-sbom-out"
+        mkdir -p "$out_dir"
+        {
+          echo "scan-dir=$scan_dir"
+          echo "out-dir=$out_dir"
+          echo "sbom-file=$out_dir/$INPUT_OUTPUT_FILE"
+          echo "containers-sbom-file=$out_dir/${INPUT_OUTPUT_FILE%.json}-containers.json"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: "26"
+        package-manager-cache: false
+
+    - name: Install cdxgen
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        tool_dir="$RUNNER_TEMP/cdxgen-tool"
+        mkdir -p "$tool_dir"
+        cp "$GITHUB_ACTION_PATH/tool/package.json" "$GITHUB_ACTION_PATH/tool/package-lock.json" "$tool_dir/"
+        npm ci --prefix "$tool_dir" --ignore-scripts --no-audit --no-fund
+        echo "bin=$tool_dir/node_modules/.bin" >> "$GITHUB_OUTPUT"
+        "$tool_dir/node_modules/.bin/cdxgen" --version
+
+    - name: Detect project types
+      id: detect
+      shell: bash
+      env:
+        SCAN_DIR: ${{ steps.inputs.outputs.scan-dir }}
+        CONTAINER_IMAGES: ${{ inputs.container-images }}
+      run: python3 -I "$GITHUB_ACTION_PATH/scripts/detect_types.py" "$SCAN_DIR" --container-images "$CONTAINER_IMAGES"
+
+    - name: Generate source SBOM
+      id: cdxgen
+      shell: bash
+      env:
+        SCAN_DIR: ${{ steps.inputs.outputs.scan-dir }}
+        SBOM_FILE: ${{ steps.inputs.outputs.sbom-file }}
+        TYPES: ${{ steps.detect.outputs.types }}
+        INSTALL_DEPS: ${{ inputs.install-deps }}
+        CDXGEN_BIN: ${{ steps.install.outputs.bin }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/scripts/run_cdxgen.sh" sources
+        echo "sbom-file=$SBOM_FILE" >> "$GITHUB_OUTPUT"
+
+    - name: Generate container image SBOM
+      id: containers
+      if: steps.detect.outputs.containers == 'true'
+      shell: bash
+      env:
+        SCAN_DIR: ${{ steps.inputs.outputs.scan-dir }}
+        SBOM_FILE: ${{ steps.inputs.outputs.containers-sbom-file }}
+        INSTALL_DEPS: "false"
+        CDXGEN_BIN: ${{ steps.install.outputs.bin }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/scripts/run_cdxgen.sh" containers
+        echo "sbom-file=$SBOM_FILE" >> "$GITHUB_OUTPUT"
+
+    - name: Summary
+      shell: bash
+      env:
+        REPORT: ${{ steps.detect.outputs.report }}
+        SBOM_FILE: ${{ steps.cdxgen.outputs.sbom-file }}
+        CONTAINERS_SBOM_FILE: ${{ steps.containers.outputs.sbom-file }}
+      run: |
+        set -euo pipefail
+        {
+          echo "## SBOM cdxgen"
+          echo "### Detected types"
+          cat "$REPORT"
+          echo "### Source SBOM: \`$(basename "$SBOM_FILE")\`"
+          python3 -I "$GITHUB_ACTION_PATH/scripts/summarize_bom.py" "$SBOM_FILE"
+          if [[ -n "$CONTAINERS_SBOM_FILE" ]]; then
+            echo "### Container image SBOM: \`$(basename "$CONTAINERS_SBOM_FILE")\`"
+            python3 -I "$GITHUB_ACTION_PATH/scripts/summarize_bom.py" "$CONTAINERS_SBOM_FILE"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload SBOMs
+      if: inputs.upload-artifact == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.inputs.outputs.out-dir }}/*.json
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}

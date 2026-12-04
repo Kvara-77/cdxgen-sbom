@@ -1,0 +1,24 @@
+version: 2
+updates:
+  # Updates SHA-pinned actions (the version comment follows).
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/workflows"]
+    schedule:
+      interval: weekly
+    # Gives the community a week to spot a compromised release.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Updates cdxgen and its lockfile.
+  - package-ecosystem: npm
+    directory: /tool
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cdxgen:
+        patterns: ["*"]
