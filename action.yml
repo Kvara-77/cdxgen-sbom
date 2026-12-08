@@ -1,5 +1,8 @@
 name: cdxgen SBOM
 description: Detects the project types in a directory and generates a CycloneDX SBOM with cdxgen.
+branding:
+  icon: package
+  color: blue
 
 inputs:
   path:
@@ -9,8 +12,20 @@ inputs:
     description: SBOM file name.
     default: bom.json
   container-images:
-    description: Also scan referenced Docker images, in a second SBOM.
+    description: Also scan referenced Docker images, one SBOM per image in a containers/ directory.
     default: "false"
+  extra-images:
+    description: More images to scan (built by the workflow, say), whitespace separated. Needs container-images.
+    default: ""
+  image-files:
+    description: Keep the file and certificate entries in the image SBOMs (thousands per image).
+    default: "false"
+  project-name:
+    description: Name of the project in the source SBOM. Defaults to the repository name.
+    default: ""
+  project-version:
+    description: Version of the project in the source SBOM. Defaults to the tag on a tag push, else the commit SHA.
+    default: ""
   install-deps:
     description: Install dependencies to find transitive ones (runs project code).
     default: "false"
@@ -31,9 +46,9 @@ outputs:
   sbom-file:
     description: Path of the source SBOM.
     value: ${{ steps.cdxgen.outputs.sbom-file }}
-  containers-sbom-file:
-    description: Path of the container image SBOM (empty if not generated).
-    value: ${{ steps.containers.outputs.sbom-file }}
+  containers-sbom-dir:
+    description: Directory holding one SBOM per container image (empty if not generated).
+    value: ${{ steps.containers.outputs.sbom-dir }}
 
 runs:
   using: composite
@@ -46,6 +61,10 @@ runs:
         INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
         INPUT_CONTAINER_IMAGES: ${{ inputs.container-images }}
         INPUT_INSTALL_DEPS: ${{ inputs.install-deps }}
+        INPUT_IMAGE_FILES: ${{ inputs.image-files }}
+        INPUT_EXTRA_IMAGES: ${{ inputs.extra-images }}
+        INPUT_PROJECT_NAME: ${{ inputs.project-name }}
+        INPUT_PROJECT_VERSION: ${{ inputs.project-version }}
         INPUT_RETENTION_DAYS: ${{ inputs.retention-days }}
         INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
@@ -60,10 +79,30 @@ runs:
         if [[ ! "$INPUT_OUTPUT_FILE" =~ ^[A-Za-z0-9._-]+\.json$ || "$INPUT_OUTPUT_FILE" == .* ]]; then
           echo "::error::output-file must be a plain .json file name"; exit 1
         fi
-        for value in "$INPUT_CONTAINER_IMAGES" "$INPUT_INSTALL_DEPS"; do
+        for value in "$INPUT_CONTAINER_IMAGES" "$INPUT_INSTALL_DEPS" "$INPUT_IMAGE_FILES"; do
           [[ "$value" == "true" || "$value" == "false" ]] || {
-            echo "::error::container-images and install-deps must be \"true\" or \"false\""; exit 1; }
+            echo "::error::container-images, install-deps and image-files must be \"true\" or \"false\""; exit 1; }
         done
+        set -f  # no glob expansion of the image list
+        for image in $INPUT_EXTRA_IMAGES; do
+          [[ "$image" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || {
+            echo "::error::Not an image reference in extra-images: $image"; exit 1; }
+        done
+        if [[ -n "$INPUT_EXTRA_IMAGES" && "$INPUT_CONTAINER_IMAGES" != "true" ]]; then
+          echo "::warning::extra-images is ignored as container-images is not \"true\"."
+        fi
+        project_name="${INPUT_PROJECT_NAME:-${GITHUB_REPOSITORY#*/}}"
+        project_version="$INPUT_PROJECT_VERSION"
+        if [[ -z "$project_version" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            project_version="$GITHUB_REF_NAME"
+          else
+            project_version="${GITHUB_SHA:0:12}"
+          fi
+        fi
+        # Both end up in GITHUB_OUTPUT, one line each.
+        [[ "$project_name$project_version" != *[$'\n\r']* ]] || {
+          echo "::error::project-name and project-version must fit on one line"; exit 1; }
         [[ "$INPUT_ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || {
           echo "::error::artifact-name may only contain letters, digits, . _ -"; exit 1; }
         [[ "$INPUT_RETENTION_DAYS" =~ ^[0-9]{1,2}$ ]] || {
@@ -74,7 +113,9 @@ runs:
           echo "scan-dir=$scan_dir"
           echo "out-dir=$out_dir"
           echo "sbom-file=$out_dir/$INPUT_OUTPUT_FILE"
-          echo "containers-sbom-file=$out_dir/${INPUT_OUTPUT_FILE%.json}-containers.json"
+          echo "containers-sbom-dir=$out_dir/containers"
+          echo "project-name=$project_name"
+          echo "project-version=$project_version"
         } >> "$GITHUB_OUTPUT"
 
     - name: Set up Node.js
@@ -111,30 +152,34 @@ runs:
         SBOM_FILE: ${{ steps.inputs.outputs.sbom-file }}
         TYPES: ${{ steps.detect.outputs.types }}
         INSTALL_DEPS: ${{ inputs.install-deps }}
+        PROJECT_NAME: ${{ steps.inputs.outputs.project-name }}
+        PROJECT_VERSION: ${{ steps.inputs.outputs.project-version }}
         CDXGEN_BIN: ${{ steps.install.outputs.bin }}
       run: |
         bash "$GITHUB_ACTION_PATH/scripts/run_cdxgen.sh" sources
         echo "sbom-file=$SBOM_FILE" >> "$GITHUB_OUTPUT"
 
-    - name: Generate container image SBOM
+    - name: Generate container image SBOMs
       id: containers
       if: steps.detect.outputs.containers == 'true'
       shell: bash
       env:
         SCAN_DIR: ${{ steps.inputs.outputs.scan-dir }}
-        SBOM_FILE: ${{ steps.inputs.outputs.containers-sbom-file }}
+        SBOM_DIR: ${{ steps.inputs.outputs.containers-sbom-dir }}
         INSTALL_DEPS: "false"
+        EXTRA_IMAGES: ${{ inputs.extra-images }}
+        IMAGE_FILES: ${{ inputs.image-files }}
         CDXGEN_BIN: ${{ steps.install.outputs.bin }}
       run: |
         bash "$GITHUB_ACTION_PATH/scripts/run_cdxgen.sh" containers
-        echo "sbom-file=$SBOM_FILE" >> "$GITHUB_OUTPUT"
+        echo "sbom-dir=$SBOM_DIR" >> "$GITHUB_OUTPUT"
 
     - name: Summary
       shell: bash
       env:
         REPORT: ${{ steps.detect.outputs.report }}
         SBOM_FILE: ${{ steps.cdxgen.outputs.sbom-file }}
-        CONTAINERS_SBOM_FILE: ${{ steps.containers.outputs.sbom-file }}
+        CONTAINERS_SBOM_DIR: ${{ steps.containers.outputs.sbom-dir }}
       run: |
         set -euo pipefail
         {
@@ -143,9 +188,9 @@ runs:
           cat "$REPORT"
           echo "### Source SBOM: \`$(basename "$SBOM_FILE")\`"
           python3 -I "$GITHUB_ACTION_PATH/scripts/summarize_bom.py" "$SBOM_FILE"
-          if [[ -n "$CONTAINERS_SBOM_FILE" ]]; then
-            echo "### Container image SBOM: \`$(basename "$CONTAINERS_SBOM_FILE")\`"
-            python3 -I "$GITHUB_ACTION_PATH/scripts/summarize_bom.py" "$CONTAINERS_SBOM_FILE"
+          if [[ -n "$CONTAINERS_SBOM_DIR" ]] && compgen -G "$CONTAINERS_SBOM_DIR/*.json" > /dev/null; then
+            echo "### Container image SBOMs: \`containers/\`"
+            python3 -I "$GITHUB_ACTION_PATH/scripts/summarize_bom.py" "$CONTAINERS_SBOM_DIR"/*.json
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
@@ -154,6 +199,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ inputs.artifact-name }}
-        path: ${{ steps.inputs.outputs.out-dir }}/*.json
+        # The whole directory, so that the image SBOMs stay in containers/.
+        path: ${{ steps.inputs.outputs.out-dir }}
         if-no-files-found: error
         retention-days: ${{ inputs.retention-days }}

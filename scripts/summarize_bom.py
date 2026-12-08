@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Print a markdown summary of a CycloneDX BOM: component counts per purl
 type and the gaps that usually make a BOM less useful (no purl, no version).
+Given several BOMs (one per container image), print one row per BOM instead.
 
-Usage: summarize_bom.py <bom.json>
+Usage: summarize_bom.py <bom.json> [<bom.json>...]
 """
 
 import collections
 import json
+import os
 import sys
+
+MAX_TYPES = 4
 
 
 def purl_type(component):
@@ -17,10 +21,12 @@ def purl_type(component):
     return purl[4:].split("/", 1)[0].split("@", 1)[0]
 
 
-def main():
-    with open(sys.argv[1], encoding="utf-8") as f:
-        bom = json.load(f)
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
+
+def summarize_one(bom):
     components = bom.get("components", [])
     by_type = collections.Counter(purl_type(c) for c in components)
     no_version = sum(1 for c in components if not c.get("version"))
@@ -38,6 +44,26 @@ def main():
     print(f"| **Total** | **{len(components)}** |\n")
     print(f"- Components without a version: {no_version}")
     print(f"- Dependency graph: {len(dependencies)} entries, {edges} edges")
+
+
+def summarize_many(paths):
+    print("| SBOM | Components | Main purl types |")
+    print("|---|---|---|")
+    for path in paths:
+        components = load(path).get("components", [])
+        by_type = collections.Counter(purl_type(c) for c in components)
+        main = ", ".join(f"`{name}` {count}" for name, count in
+                         sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_TYPES])
+        print(f"| `{os.path.basename(path)}` | {len(components)} | {main} |")
+    print()
+
+
+def main():
+    paths = sys.argv[1:]
+    if len(paths) == 1:
+        summarize_one(load(paths[0]))
+    else:
+        summarize_many(paths)
 
 
 if __name__ == "__main__":
