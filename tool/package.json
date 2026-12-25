@@ -3,6 +3,6 @@
   "private": true,
   "description": "Pins the exact cdxgen version (and, through package-lock.json, every transitive dependency with its integrity hash) installed by the action.",
   "dependencies": {
-    "@cdxgen/cdxgen": "13.9.0"
+    "@cdxgen/cdxgen": "13.10.1"
   }
 }
